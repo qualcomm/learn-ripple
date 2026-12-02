@@ -60,10 +60,13 @@ RUN wget -q "https://softwarecenter.qualcomm.com/api/download/software/sdks/Hexa
     && find ${TOOLS}/lib -mindepth 1 -maxdepth 1 ! -name 'libedit*' ! -name 'iss' ! -name 'libclade*' -exec rm -rf {} +
 
 # ---------------------------------------------------------------------------
-# LLVM source
+# Follow Ripple's default branch and build ELD from its matching LLVM release.
 # ---------------------------------------------------------------------------
-RUN git clone --depth 1 https://github.com/qualcomm/ripple.git /build/llvm-project
-RUN git clone --depth 1 https://github.com/qualcomm/eld.git /build/eld
+RUN git clone --depth 1 https://github.com/qualcomm/ripple.git /build/llvm-project \
+    && LLVM_VERSION_MAJOR=$(sed -nE 's/^[[:space:]]*set\(LLVM_VERSION_MAJOR[[:space:]]+([0-9]+)\).*$/\1/p' /build/llvm-project/cmake/Modules/LLVMVersion.cmake | head -n 1) \
+    && test -n "${LLVM_VERSION_MAJOR}" \
+    && git clone --depth 1 --branch "release/${LLVM_VERSION_MAJOR}.x" \
+        https://github.com/qualcomm/eld.git /build/eld
 
 FROM sources AS build-llvm
 
@@ -130,6 +133,7 @@ SHELL ["/usr/bin/bash", "-c"]
 # Build Hexagon compiler-rt for Hexagon
 # ---------------------------------------------------------------------------
 RUN . ${HEXAGON_SDK_ROOT_DL}/setup_sdk_env.source && \
+    export PATH=/opt/hexagon/bin:$PATH && \
     cmake -G Ninja \
         -S /build/llvm-project/compiler-rt \
         -B /build/build-hexagon-rt \
@@ -142,6 +146,9 @@ RUN . ${HEXAGON_SDK_ROOT_DL}/setup_sdk_env.source && \
         -DCOMPILER_RT_OS_DIR= \
         -DCOMPILER_RT_BUILD_BUILTINS=OFF \
         -DCOMPILER_RT_BUILD_RIPPLE=ON \
+        -DHEXAGON_SDK_ROOT="${HEXAGON_SDK_ROOT_DL}" \
+        -DHEXAGON_TOOLS_ROOT="${DEFAULT_HEXAGON_TOOLS_ROOT}/Tools" \
+        -DHEXAGON_ARCH_VERSION=v81 \
         -DCOMPILER_RT_BUILD_CRT=OFF \
         -DCOMPILER_RT_BUILD_CTX_PROFILE=OFF \
         -DCOMPILER_RT_BUILD_GWP_ASAN=OFF \
@@ -186,7 +193,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libc++abi-dev \
     bash \
     wget \
-    vim \
+    vim-gtk3 \
     powerline fonts-powerline \
     bash-completion \
     fzf \
@@ -194,14 +201,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     less \
     && rm -rf /var/lib/apt/lists/*
 
-# Install libncurses.so.5 and libtinfo.so.5 from Ubuntu 22.04 (Jammy)
-RUN wget -q http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libncurses5_6.3-2ubuntu0.1_amd64.deb \
-    && wget -q http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.1_amd64.deb \
-    && apt-get install -y --no-install-recommends ./libncurses5_6.3-2ubuntu0.1_amd64.deb ./libtinfo5_6.3-2ubuntu0.1_amd64.deb \
-    && rm -rf libncurses5_6.3-2ubuntu0.1_amd64.deb libtinfo5_6.3-2ubuntu0.1_amd64.deb
+# Ubuntu 24.04 no longer packages the simulator's ABI-5 ncurses libraries.
+# Install them from Jammy through APT so repository signatures are verified.
+RUN echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu jammy universe' \
+      > /etc/apt/sources.list.d/jammy-ncurses.list \
+    && echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu jammy-updates universe' \
+      >> /etc/apt/sources.list.d/jammy-ncurses.list \
+    && echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://security.ubuntu.com/ubuntu jammy-security universe' \
+      >> /etc/apt/sources.list.d/jammy-ncurses.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends libncurses5 libtinfo5 \
+    && rm -f /etc/apt/sources.list.d/jammy-ncurses.list \
+    && rm -rf /var/lib/apt/lists/*
 
 # Copy the installed Hexagon toolchain
 COPY --link --from=build-compiler-rt /opt/hexagon /opt/hexagon
+ENV PATH=/opt/hexagon/bin:${PATH}
 
 # Copy the Hexagon SDK (needed at test-suite build time for headers/libs)
 COPY --link --from=build-compiler-rt /build/Hexagon_SDK/6.5.0.0 /opt/hexagon-sdk
@@ -220,6 +235,9 @@ USER ripple
 WORKDIR /home/ripple
 
 FROM toolchain AS test-suite
+ARG HEXAGON_ARCH=81
+
+ENV HEXAGON_ARCH=${HEXAGON_ARCH}
 
 # ---------------------------------------------------------------------------
 # Clone the test suite and build it for Hexagon (standalone / sim)
@@ -229,9 +247,8 @@ RUN git clone --depth 1 https://github.com/qualcomm/ripple-test-suite.git /home/
 
 SHELL ["/usr/bin/bash", "-c"]
 
-ARG HEXAGON_ARCH=81
-
 RUN . /opt/hexagon-sdk/setup_sdk_env.source && \
+    export PATH=/opt/hexagon/bin:$PATH && \
     cmake -G Ninja \
         -S /home/ripple/ripple-test-suite \
         -B /home/ripple/ripple-test-suite/build \
@@ -241,20 +258,20 @@ RUN . /opt/hexagon-sdk/setup_sdk_env.source && \
         "-DCMAKE_CXX_FLAGS=--target=hexagon-unknown-unknown-elf -O2 -mv${HEXAGON_ARCH} -mhvx -mhvx-length=128B -std=c++11 -stdlib=libstdc++" \
         -DCMAKE_SYSROOT=${DEFAULT_HEXAGON_TOOLS_ROOT}/Tools/target/hexagon \
         "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=eld" \
-        "-DCMAKE_CROSSCOMPILING_EMULATOR=${DEFAULT_HEXAGON_TOOLS_ROOT}/Tools/bin/hexagon-sim;--simulated_returnval;--" \
+        "-DCMAKE_CROSSCOMPILING_EMULATOR=${DEFAULT_HEXAGON_TOOLS_ROOT}/Tools/bin/hexagon-sim;--march;v${HEXAGON_ARCH};--simulated_returnval;--" \
     && cmake --build /home/ripple/ripple-test-suite/build
 
-# Clone and build documentation (three books)
-RUN git clone --depth 1 https://github.com/qualcomm/learn-ripple.git /home/ripple/learn-ripple \
-    && rm -rf /home/ripple/learn-ripple/.git
+# Build documentation from the local checkout used as the Docker build context.
+COPY --chown=ripple:ripple . /home/ripple/learn-ripple
 RUN mdbook build -d build /home/ripple/learn-ripple \
     && mdbook build -d build /home/ripple/learn-ripple/opt/hexagon \
     && mdbook build -d build /home/ripple/learn-ripple/troubleshooting
 
 # Shell setup — kept after the build so config changes don't bust the build cache
-COPY --chown=ripple:ripple --chmod=644 bashrc /tmp/bashrc.extra
-COPY --chown=ripple:ripple --chmod=644 welcome /home/ripple/.welcome
-COPY --chown=ripple:ripple --chmod=600 bash_history /home/ripple/.bash_history
+COPY --chown=ripple:ripple --chmod=644 containers/bashrc /tmp/bashrc.extra
+COPY --chown=ripple:ripple --chmod=644 containers/welcome /home/ripple/.welcome
+COPY --chown=ripple:ripple --chmod=600 containers/bash_history /home/ripple/.bash_history
+COPY --chown=ripple:ripple --chmod=644 .vimrc /home/ripple/.vimrc
 RUN cat /tmp/bashrc.extra >> /home/ripple/.bashrc && rm /tmp/bashrc.extra
 
 CMD ["/bin/bash", "--login", "-i"]

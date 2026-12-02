@@ -1,5 +1,6 @@
 . /opt/hexagon-sdk/setup_sdk_env.source > /dev/null 2>&1
-export PATH=$PATH:/opt/hexagon/bin
+# SDK setup can change PATH; keep the Ripple compiler ahead of other toolchains.
+export PATH=/opt/hexagon/bin:$PATH
 
 # Powerline
 powerline-daemon -q
