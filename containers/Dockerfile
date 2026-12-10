@@ -193,7 +193,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libc++abi-dev \
     bash \
     wget \
-    vim-gtk3 \
+    vim \
     powerline fonts-powerline \
     bash-completion \
     fzf \
